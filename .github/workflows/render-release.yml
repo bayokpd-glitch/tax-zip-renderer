@@ -1,0 +1,159 @@
+name: Render Release Zips
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag containing uploaded .zip assets, for example v1"
+        required: true
+        default: "v1"
+      videos_parallel:
+        description: "How many zip packages to render at the same time"
+        required: true
+        default: "2"
+      remotion_concurrency:
+        description: "Remotion concurrency per render"
+        required: true
+        default: "2"
+
+permissions:
+  contents: write
+
+jobs:
+  find-zips:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      max_parallel: ${{ steps.matrix.outputs.max_parallel }}
+    steps:
+      - name: Download release zip list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p release-zips
+          gh release download "$RELEASE_TAG" --pattern "*.zip" --dir release-zips
+          ls -lah release-zips
+
+      - name: Build render matrix
+        id: matrix
+        env:
+          VIDEOS_PARALLEL: ${{ inputs.videos_parallel }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          def positive_int(value, default):
+              try:
+                  parsed = int(str(value).strip())
+                  return parsed if parsed > 0 else default
+              except Exception:
+                  return default
+
+          rows = []
+          for zip_path in sorted(Path('release-zips').glob('*.zip')):
+              stem = re.sub(r'[^A-Za-z0-9_.-]+', '-', zip_path.stem).strip('-') or 'video'
+              rows.append({'zip': zip_path.name, 'stem': stem})
+
+          if not rows:
+              raise SystemExit('No .zip assets found on the release.')
+
+          out = Path(os.environ['GITHUB_OUTPUT'])
+          with out.open('a', encoding='utf-8') as fh:
+              fh.write('matrix=' + json.dumps({'include': rows}, separators=(',', ':')) + '\n')
+              fh.write('max_parallel=' + str(positive_int(os.environ.get('VIDEOS_PARALLEL'), 2)) + '\n')
+
+          print(f'Found {len(rows)} zip package(s).')
+          PY
+
+  render:
+    needs: find-zips
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.find-zips.outputs.max_parallel) }}
+      matrix: ${{ fromJSON(needs.find-zips.outputs.matrix) }}
+    steps:
+      - name: Checkout renderer
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download and unpack package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p package public out
+          gh release download "$RELEASE_TAG" --pattern "${{ matrix.zip }}" --dir package
+          unzip -q "package/${{ matrix.zip }}" -d public
+          find public -maxdepth 3 -type f | sed 's#^#  #'
+
+      - name: Validate render package
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          public = Path('public')
+          plan_path = public / 'avatar_plan.json'
+          if not plan_path.exists():
+              raise SystemExit('Missing public/avatar_plan.json. Upload a zip created by the Avatar Tax GUI.')
+
+          data = json.loads(plan_path.read_text(encoding='utf-8'))
+          avatar = data.get('avatarVideo')
+          if not avatar or not (public / avatar).exists():
+              raise SystemExit(f"Missing avatar video referenced by avatar_plan.json: {avatar!r}")
+
+          sfx = data.get('sfx') or {}
+          missing_sfx = [name for name, rel in sfx.items() if rel and not (public / rel).exists()]
+          if missing_sfx:
+              print('Warning: missing SFX files:', ', '.join(missing_sfx))
+
+          print('Package looks renderable.')
+          PY
+
+      - name: Render video
+        env:
+          REQUESTED_CONCURRENCY: ${{ inputs.remotion_concurrency }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import os
+
+          def positive_int(value, default):
+              try:
+                  parsed = int(str(value).strip())
+                  return parsed if parsed > 0 else default
+              except Exception:
+                  return default
+
+          requested = positive_int(os.environ.get('REQUESTED_CONCURRENCY'), 2)
+          safe = min(requested, os.cpu_count() or requested)
+          print(f'REMOTION_CONCURRENCY={safe}')
+          PY
+          npx remotion render src/index.ts AvatarTax "out/${{ matrix.stem }}.mp4" --concurrency="$REMOTION_CONCURRENCY"
+
+      - name: Upload rendered video artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rendered-${{ matrix.stem }}
+          path: out/${{ matrix.stem }}.mp4
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload rendered video to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release upload "$RELEASE_TAG" "out/${{ matrix.stem }}.mp4" --clobber

@@ -1,0 +1,11 @@
+node_modules/
+out/
+package/
+release-zips/
+
+public/avatar/
+public/images/
+public/avatar_plan.json
+
+.DS_Store
+*.log
